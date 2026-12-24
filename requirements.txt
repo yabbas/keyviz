@@ -1,0 +1,10 @@
+# Required
+pynput>=1.7.6
+mss>=9.0
+Pillow>=9.1
+
+# Optional: system-tray icon
+pystray>=0.19
+
+# Optional: frames and names the clicked button, menu item, etc.
+uiautomation>=2.0; sys_platform == "win32"

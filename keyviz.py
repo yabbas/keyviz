@@ -28,9 +28,9 @@ Global hotkeys
   Ctrl + Alt + Z   toggle the live magnifier
 
 Install
-  pip install pynput mss Pillow
-  pip install pystray             # system-tray icon when minimised
-  pip install uiautomation        # optional, Windows only: element framing
+  pip install -r requirements.txt
+  (pynput, mss and Pillow are required; pystray gives the tray icon and
+  uiautomation, Windows only, the element framing - both are optional)
 
 Run
   python keyviz.py
@@ -48,6 +48,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
@@ -111,6 +112,20 @@ DEFAULTS = {
     "spotlight_radius": 120,     # pixels
     "spotlight_dim": 65,         # how dark the rest of the screen goes, %
 }
+# Allowed (lowest, highest) values; used by the settings window and when loading
+LIMITS = {
+    "zoom_factor": (1.5, 10),
+    "display_seconds": (0.5, 15),
+    "zoom_hold_seconds": (0, 60),
+    "font_size": (10, 60),
+    "max_lines": (1, 10),
+    "spotlight_seconds": (1, 120),
+    "spotlight_radius": (30, 600),
+    "spotlight_dim": (10, 95),
+}
+ALIGNMENTS = ["left", "centre", "right"]
+MIN_AREA = (80, 50)        # smallest screen area that can be chosen, pixels
+MAX_TYPING = 200           # characters of one typing line kept for Backspace
 DOUBLE_TAP_SECONDS = 0.45  # max gap between the two taps
 TAP_MAX_SECONDS = 0.35     # a key held longer than this is not a tap
 
@@ -127,29 +142,86 @@ STYLE = {
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
+def clean_value(key, val):
+    """Return val made safe for setting `key`; raise ValueError if it can't be."""
+    default = DEFAULTS[key]
+    if key in LIMITS:
+        lo, hi = LIMITS[key]
+        try:
+            val = float(val)
+        except TypeError:
+            raise ValueError(key) from None
+        if math.isnan(val):
+            raise ValueError(key)
+        return type(default)(min(max(val, lo), hi))
+    if key in ("key_area", "zoom_area"):
+        if val is None:
+            return None
+        if isinstance(val, list) and len(val) == 4 and all(type(v) is int for v in val) \
+                and val[2] >= MIN_AREA[0] and val[3] >= MIN_AREA[1]:
+            return val
+        raise ValueError(key)
+    if type(val) is not type(default) or val == "" or (key == "align" and val not in ALIGNMENTS):
+        raise ValueError(key)
+    return val
+
+
 def load_config():
+    """Saved settings; anything missing or damaged falls back to its default."""
     cfg = dict(DEFAULTS)
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
-            cfg.update({k: v for k, v in json.load(fh).items() if k in DEFAULTS})
+            saved = json.load(fh)
     except (OSError, ValueError):
-        pass
+        return cfg
+    if isinstance(saved, dict):
+        for key in DEFAULTS.keys() & saved.keys():
+            try:
+                cfg[key] = clean_value(key, saved[key])
+            except ValueError:
+                print("Ignoring bad setting:", key)
     return cfg
 
 
 def save_config(cfg):
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        tmp = CONFIG_PATH + ".tmp"  # swap in whole, so a crash can't truncate it
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=2)
+        os.replace(tmp, CONFIG_PATH)
     except OSError as exc:
         print("Could not save settings:", exc)
 
 
+def new_grabber():
+    """A screen grabber (mss 10.2 renamed mss.mss to mss.MSS)."""
+    return mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+
+
 def virtual_screen():
-    """(left, top, width, height) of the whole desktop across all monitors."""
-    with mss.mss() as s:
+    """(left, top, width, height) of the whole desktop across all monitors.
+
+    Always asked for afresh, because monitors can be plugged in while running.
+    """
+    if IS_WIN:
+        metric = ctypes.windll.user32.GetSystemMetrics
+        return metric(76), metric(77), metric(78), metric(79)  # SM_*VIRTUALSCREEN
+    with new_grabber() as s:
         m = s.monitors[0]
         return m["left"], m["top"], m["width"], m["height"]
+
+
+def screen_bounds():
+    """The whole desktop as (left, top, right, bottom)."""
+    x, y, w, h = virtual_screen()
+    return x, y, x + w, y + h
+
+
+def on_screen(area):
+    """Is a usable part of this [x, y, w, h] area on the desktop?"""
+    x, y, w, h = area
+    l, t, r, b = screen_bounds()
+    return min(x + w, r) - max(x, l) >= MIN_AREA[0] and min(y + h, b) - max(y, t) >= MIN_AREA[1]
 
 
 def double_click_seconds():
@@ -175,6 +247,13 @@ def win_held_modifiers():
         held.add("Shift")
     if gaks(0x5B) & 0x8000 or gaks(0x5C) & 0x8000:
         held.add("Win")
+    # AltGr reaches us as left Ctrl + right Alt: report it as the one key it is
+    if gaks(0xA5) & 0x8000 and gaks(0xA2) & 0x8000:
+        held.add("AltGr")
+        if not gaks(0xA3) & 0x8000:
+            held.discard("Ctrl")
+        if not gaks(0xA4) & 0x8000:
+            held.discard("Alt")
     return held
 
 
@@ -249,6 +328,7 @@ def _keys(*names):
     return [getattr(K, n) for n in names if hasattr(K, n)]
 
 
+ALT_NAME = "Option" if IS_MAC else "Alt"
 WIN_NAME = "Cmd" if IS_MAC else ("Win" if IS_WIN else "Super")
 MODIFIERS = {}
 for _k in _keys("ctrl", "ctrl_l", "ctrl_r"):
@@ -256,12 +336,12 @@ for _k in _keys("ctrl", "ctrl_l", "ctrl_r"):
 for _k in _keys("shift", "shift_l", "shift_r"):
     MODIFIERS[_k] = "Shift"
 for _k in _keys("alt", "alt_l", "alt_r"):
-    MODIFIERS[_k] = "Option" if IS_MAC else "Alt"
+    MODIFIERS[_k] = ALT_NAME
 for _k in _keys("alt_gr"):
     MODIFIERS[_k] = "AltGr"
 for _k in _keys("cmd", "cmd_l", "cmd_r"):
     MODIFIERS[_k] = WIN_NAME
-MOD_ORDER = ["Ctrl", WIN_NAME, "Alt", "Option", "AltGr", "Shift"]
+MOD_ORDER = ["Ctrl", WIN_NAME, ALT_NAME, "AltGr", "Shift"]
 
 SPECIAL = {}
 for _name, _label in [
@@ -309,6 +389,16 @@ def key_label(key):
             return MEDIA_VK[vk]
         return f"Key {vk}"
     return ch or "?"
+
+
+def hotkey_letter(key, mods):
+    """"K" or "Z" if this press is one of the global hotkeys, else None."""
+    if not (mods >= {"Ctrl", ALT_NAME} or "AltGr" in mods):
+        return None
+    if IS_MAC:  # Option changes the character, so go by the physical key
+        return {40: "K", 6: "Z"}.get(getattr(key, "vk", None))
+    label = key_label(key)
+    return label if label in ("K", "Z") else None
 
 
 def trigger_name(key):
@@ -368,7 +458,7 @@ def select_region(root, message):
         sx, sy = state["start"]
         x, y = min(sx, e.x_root), min(sy, e.y_root)
         w, h = abs(e.x_root - sx), abs(e.y_root - sy)
-        if w >= 80 and h >= 50:
+        if w >= MIN_AREA[0] and h >= MIN_AREA[1]:
             state["result"] = (int(x), int(y), int(w), int(h))
             top.destroy()
         else:  # too small - try again
@@ -486,13 +576,13 @@ class ZoomOverlay(Overlay):
         else:
             self.set_visible(False)
 
-    def render(self, res, caption):
+    def render(self, res, caption, resample=Image.LANCZOS):
         img = res["img"]
         ox, oy = res["origin"]
         iw, ih = img.size
         s = min(self.w / iw, self.h / ih)
         nw, nh = max(1, int(iw * s)), max(1, int(ih * s))
-        out = img.resize((nw, nh), Image.LANCZOS)
+        out = img.resize((nw, nh), resample)
         d = ImageDraw.Draw(out)
 
         def tr(px, py):
@@ -556,15 +646,16 @@ class Spotlight(tk.Toplevel):
 
     def start(self):
         cfg = self.app.cfg
-        self.until = time.time() + float(cfg["spotlight_seconds"])
+        self.until = time.monotonic() + float(cfg["spotlight_seconds"])
         if not self.active:
             self.vx, self.vy, vw, vh = virtual_screen()  # monitors may have changed
             self.geometry(f"{vw}x{vh}{self.vx:+d}{self.vy:+d}")
+            self.attributes("-alpha", 0.0)  # or it flashes solid black first
             self.deiconify()
             self.attributes("-topmost", True)
             make_click_through(self)
             self.active, self.alpha = True, None
-            self.update_spot(time.time())
+            self.update_spot(time.monotonic())
             for w in (self.app.key_win, self.app.zoom_win):  # keep these readable
                 w.lift()
 
@@ -620,14 +711,17 @@ class CaptureWorker(threading.Thread):
         self._loop()
 
     def _loop(self):
-        with mss.mss() as sct:
-            m = sct.monitors[0]
-            bounds = (m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"])
+        with new_grabber() as sct:
             while True:
                 job = self.jobs.get()
+                # Only the newest picture is ever shown, so after a burst of
+                # clicks skip straight to it instead of falling behind.
+                while job is not None and not self.jobs.empty():
+                    job = self.jobs.get()
                 if job is None:
                     return
                 try:
+                    bounds = screen_bounds()
                     res = self._point(sct, bounds, job) if job["type"] == "point" \
                         else self._drag(sct, bounds, job)
                     res["id"] = job["id"]
@@ -695,13 +789,15 @@ class CaptureWorker(threading.Thread):
 # --------------------------------------------------------------------------
 class Line:
     def __init__(self, kind, text, count=1):
-        self.kind, self.text, self.count = kind, text, count
-        self.t = time.time()
+        self.kind, self.text = kind, text
+        self.count = count  # touchpads scroll in fractions of a notch
+        self.t = time.monotonic()
 
     def display(self):
         if self.kind == "typing":
             return self.text if len(self.text) <= 40 else "…" + self.text[-39:]
-        return self.text + (f"  ×{self.count}" if self.count > 1 else "")
+        n = int(self.count + 0.5)
+        return self.text + (f"  ×{n}" if n > 1 else "")
 
 
 # --------------------------------------------------------------------------
@@ -747,22 +843,17 @@ class Panel:
 
         look = ttk.LabelFrame(f, text="Appearance and timing", padding=8)
         look.grid(row=0, column=1, sticky="new", pady=(0, 8), padx=(10, 0))
-        spins = [("zoom_factor", "Zoom factor (×)", 1.5, 10, 0.5),
-                 ("display_seconds", "Keystroke display time (s)", 0.5, 15, 0.5),
-                 ("zoom_hold_seconds", "Zoom display time (s, 0 = keep)", 0, 60, 1),
-                 ("font_size", "Font size", 10, 60, 1),
-                 ("max_lines", "Lines shown at once", 1, 10, 1)]
-        for i, (k, text, lo, hi, inc) in enumerate(spins):
-            ttk.Label(look, text=text).grid(row=i, column=0, sticky="w")
-            v = tk.DoubleVar(value=cfg[k])
-            self.vars[k] = v
-            ttk.Spinbox(look, from_=lo, to=hi, increment=inc, textvariable=v, width=7) \
-                .grid(row=i, column=1, sticky="e", pady=1)
-            v.trace_add("write", lambda *a, k=k: self._changed(k))
+        spins = [("zoom_factor", "Zoom factor (×)", 0.5),
+                 ("display_seconds", "Keystroke display time (s)", 0.5),
+                 ("zoom_hold_seconds", "Zoom display time (s, 0 = keep)", 1),
+                 ("font_size", "Font size", 1),
+                 ("max_lines", "Lines shown at once", 1)]
+        for i, (k, text, inc) in enumerate(spins):
+            self._spin(look, i, k, text, inc)
         ttk.Label(look, text="Alignment").grid(row=len(spins), column=0, sticky="w")
         av = tk.StringVar(value=cfg["align"])
         self.vars["align"] = av
-        ttk.Combobox(look, textvariable=av, values=["left", "centre", "right"],
+        ttk.Combobox(look, textvariable=av, values=ALIGNMENTS,
                      state="readonly", width=7).grid(row=len(spins), column=1, sticky="e")
         av.trace_add("write", lambda *a: self._changed("align"))
 
@@ -772,23 +863,18 @@ class Panel:
         ttk.Label(spot, text="Key to double-tap").grid(row=1, column=0, sticky="w")
         kv = tk.StringVar(value=cfg["spotlight_key"])
         self.vars["spotlight_key"] = kv
-        keys = ["Ctrl", "Shift", "Option" if IS_MAC else "Alt", WIN_NAME, "Caps Lock",
+        keys = ["Ctrl", "Shift", ALT_NAME, WIN_NAME, "Caps Lock",
                 "Esc", "F8", "F9", "F10", "F12"]
         ttk.Combobox(spot, textvariable=kv, values=keys, state="readonly", width=9) \
             .grid(row=1, column=1, sticky="e", pady=1)
         kv.trace_add("write", lambda *a: self._changed("spotlight_key"))
         self.record_btn = ttk.Button(spot, text="Record\u2026", width=10, command=app.record_spotlight_key)
         self.record_btn.grid(row=1, column=2, padx=(4, 0))
-        for i, (k, text, lo, hi, inc) in enumerate([
-                ("spotlight_seconds", "Time on screen (s)", 1, 120, 1),
-                ("spotlight_radius", "Circle radius (px)", 30, 600, 10),
-                ("spotlight_dim", "Screen dimming (%)", 10, 95, 5)], start=2):
-            ttk.Label(spot, text=text).grid(row=i, column=0, sticky="w")
-            v = tk.DoubleVar(value=cfg[k])
-            self.vars[k] = v
-            ttk.Spinbox(spot, from_=lo, to=hi, increment=inc, textvariable=v, width=7) \
-                .grid(row=i, column=1, sticky="e", pady=1)
-            v.trace_add("write", lambda *a, k=k: self._changed(k))
+        for i, (k, text, inc) in enumerate([
+                ("spotlight_seconds", "Time on screen (s)", 1),
+                ("spotlight_radius", "Circle radius (px)", 10),
+                ("spotlight_dim", "Screen dimming (%)", 5)], start=2):
+            self._spin(spot, i, k, text, inc)
 
         btns = ttk.Frame(f)
         btns.grid(row=3, column=0, columnspan=2, sticky="ew")
@@ -808,20 +894,28 @@ class Panel:
         v.trace_add("write", lambda *a: self._changed(key))
         return ttk.Checkbutton(parent, text=text, variable=v)
 
+    def _spin(self, parent, row, key, text, step):
+        value = self.app.cfg[key]
+        v = (tk.IntVar if isinstance(value, int) else tk.DoubleVar)(value=value)
+        self.vars[key] = v
+        lo, hi = LIMITS[key]
+        ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w")
+        box = ttk.Spinbox(parent, from_=lo, to=hi, increment=step, textvariable=v, width=7)
+        box.grid(row=row, column=1, sticky="e", pady=1)
+        v.trace_add("write", lambda *a: self._changed(key))
+        # when typing is finished, show the value really in use
+        box.bind("<FocusOut>", lambda e: v.set(self.app.cfg[key]))
+
     def _changed(self, key):
         try:
-            val = self.vars[key].get()
-        except (tk.TclError, ValueError):
+            val = clean_value(key, self.vars[key].get())
+        except (tk.TclError, ValueError, OverflowError):
             return  # half-typed number
-        if key in ("font_size", "max_lines", "spotlight_radius"):
-            val = int(val)
+        if val == self.app.cfg[key]:
+            return
         self.app.cfg[key] = val
         save_config(self.app.cfg)
         self.app.settings_changed(key)
-
-    def set_var(self, key, value):
-        if key in self.vars and self.vars[key].get() != value:
-            self.vars[key].set(value)
 
     def refresh(self):
         x, y, w, h = self.app.cfg["key_area"]
@@ -906,9 +1000,10 @@ class App:
         self.cfg = load_config()
         self.root = tk.Tk()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        if not self.cfg["key_area"]:
+        # first run, or the area was on a monitor that is no longer there
+        if not self.cfg["key_area"] or not on_screen(self.cfg["key_area"]):
             self.cfg["key_area"] = [40, sh - 300, int(sw * 0.45), 220]
-        if not self.cfg["zoom_area"]:
+        if not self.cfg["zoom_area"] or not on_screen(self.cfg["zoom_area"]):
             self.cfg["zoom_area"] = [sw - 480, 40, 440, 320]
 
         self.q = queue.Queue()
@@ -916,7 +1011,8 @@ class App:
         self.mods, self.chord_mods, self.mod_used = set(), set(), False
         self.press, self.last_click = {}, None
         self.paused = self.selecting = self.recording = self.closed = False
-        self.tap_down, self.tap_t0, self.last_tap = None, 0.0, 0.0
+        self.tap_down, self.tap_t0, self.last_tap = None, 0.0, -math.inf
+        self.hotkey_down = False
         self.dirty = True
         self.dbl = double_click_seconds()
         self.zoom_res, self.zoom_caption, self.zoom_until = None, "", None
@@ -932,10 +1028,14 @@ class App:
 
         self.worker = CaptureWorker(self)
         self.worker.start()
-        self.sct = mss.mss()
+        self.sct = new_grabber()
         self.mouse_ctl = mouse.Controller()
         self.kb_listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
-        self.ms_listener = mouse.Listener(on_click=self._on_click, on_scroll=self._on_scroll)
+        if IS_WIN:  # read the wheel ourselves: see _wheel_filter
+            self.ms_listener = mouse.Listener(on_click=self._on_click,
+                                              win32_event_filter=self._wheel_filter)
+        else:
+            self.ms_listener = mouse.Listener(on_click=self._on_click, on_scroll=self._on_scroll)
         self.kb_listener.start()
         self.ms_listener.start()
 
@@ -946,10 +1046,10 @@ class App:
 
     # ---- listener threads: record and hand over, nothing else -------------
     def _on_press(self, key):
-        self.q.put(("key", key, True, time.time(), win_held_modifiers()))
+        self.q.put(("key", key, True, time.monotonic(), win_held_modifiers()))
 
     def _on_release(self, key):
-        self.q.put(("key", key, False, time.time(), None))
+        self.q.put(("key", key, False, time.monotonic(), None))
 
     def _zoom_wanted(self):
         c = self.cfg
@@ -960,13 +1060,31 @@ class App:
         if pressed and self._zoom_wanted():
             jid = next(self._ids)
             self.worker.submit({"type": "point", "x": x, "y": y, "id": jid})
-        self.q.put(("click", x, y, button, pressed, time.time(), jid, win_held_modifiers()))
+        self.q.put(("click", x, y, button, pressed, time.monotonic(), jid, win_held_modifiers()))
 
     def _on_scroll(self, x, y, dx, dy):
-        self.q.put(("scroll", x, y, dx, dy, time.time(), win_held_modifiers()))
+        self.q.put(("scroll", x, y, dx, dy, time.monotonic(), win_held_modifiers()))
+
+    def _wheel_filter(self, msg, data):
+        """Windows: pynput rounds the wheel down to whole notches, which loses
+        slow upward touchpad scrolling and inflates downward, so use raw data."""
+        if msg in (0x020A, 0x020E):  # WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+            notches = ctypes.c_short(data.mouseData >> 16).value / 120
+            dx, dy = (0, notches) if msg == 0x020A else (notches, 0)
+            self._on_scroll(data.pt.x, data.pt.y, dx, dy)
+        return True
 
     # ---- main (Tk) thread ---------------------------------------------------
     def tick(self):
+        try:
+            self._tick()
+        except Exception:  # one bad event must not freeze the overlays for good
+            traceback.print_exc()
+        if not self.closed:
+            busy = self.spotlight.active or self.cfg["live_zoom"]
+            self.root.after(16 if busy else 30, self.tick)
+
+    def _tick(self):
         try:
             while True:
                 self.handle(self.q.get_nowait())
@@ -974,7 +1092,7 @@ class App:
                     return
         except queue.Empty:
             pass
-        now = time.time()
+        now = time.monotonic()
         keep = [l for l in self.lines if now - l.t < float(self.cfg["display_seconds"])]
         if len(keep) != len(self.lines):
             self.lines, self.dirty = keep, True
@@ -995,7 +1113,6 @@ class App:
                 if getattr(w, "shown", False) or getattr(w, "active", False):
                     w.attributes("-topmost", True)
                     w.lift()
-        self.root.after(16, self.tick)
 
     def handle(self, ev):
         kind = ev[0]
@@ -1004,10 +1121,11 @@ class App:
             return
         if kind == "zoom":
             res = ev[1]
-            if res["id"] == self.current_zoom_id and not self.cfg["live_zoom"]:
+            # settings may have changed, or KeyViz been paused, since the click
+            if res["id"] == self.current_zoom_id and self._zoom_wanted():
                 self.zoom_res = res
                 hold = float(self.cfg["zoom_hold_seconds"])
-                self.zoom_until = time.time() + hold if hold > 0 else None
+                self.zoom_until = time.monotonic() + hold if hold > 0 else None
                 self.zoom_win.render(res, self.zoom_caption)
             return
         if self.selecting:
@@ -1050,7 +1168,7 @@ class App:
             if name == self.tap_down:
                 return  # auto-repeat while held
             if self.tap_down is not None or name != self.cfg["spotlight_key"]:
-                self.last_tap = 0.0  # another key got involved
+                self.last_tap = -math.inf  # another key got involved
             self.tap_down, self.tap_t0 = name, t
             return
         if name != self.tap_down:
@@ -1058,13 +1176,13 @@ class App:
         self.tap_down = None
         if name == self.cfg["spotlight_key"] and t - self.tap_t0 <= TAP_MAX_SECONDS:
             if t - self.last_tap <= DOUBLE_TAP_SECONDS:
-                self.last_tap = 0.0
+                self.last_tap = -math.inf
                 if self.cfg["spotlight_enabled"]:
                     self.spotlight.toggle()
             else:
                 self.last_tap = t
         else:
-            self.last_tap = 0.0
+            self.last_tap = -math.inf
 
     def record_spotlight_key(self):
         self.recording = not self.recording
@@ -1080,8 +1198,12 @@ class App:
         if not self.paused:
             self.track_tap(key, pressed, t)
         mod = MODIFIERS.get(key)
+        if mod or (not pressed and key_label(key) in ("K", "Z")):
+            self.hotkey_down = False
         if mod:
             if pressed:
+                if snapshot is not None:  # forget keys whose release we never saw
+                    self.mods &= snapshot  # (Win + L, or an administrator prompt)
                 if not self.mods:
                     self.chord_mods, self.mod_used = set(), False
                 self.mods.add(mod)
@@ -1100,8 +1222,12 @@ class App:
         self.mod_used = True
         label = key_label(key)
 
-        if self.mods >= {"Ctrl", "Alt"} and label in ("K", "Z"):
-            if label == "K":
+        hotkey = hotkey_letter(key, self.mods)
+        if hotkey:
+            if self.hotkey_down:
+                return  # auto-repeat: holding the keys must not toggle again
+            self.hotkey_down = True
+            if hotkey == "K":
                 self.toggle_pause()
             elif not self.paused:
                 self.set_option("live_zoom", not self.cfg["live_zoom"])
@@ -1109,12 +1235,12 @@ class App:
         if self.paused:
             return
 
-        if not (self.mods - {"Shift"}):
+        if not (self.mods - {"Shift", "AltGr"}):  # AltGr types characters too, e.g. €
             ch = typed_char(key)
             typing = self.last_line("typing")
             if ch is not None and self.cfg["show_typing"]:
                 if typing:
-                    typing.text += ch
+                    typing.text = (typing.text + ch)[-MAX_TYPING:]
                     typing.t = t
                     self.dirty = True
                 else:
@@ -1125,6 +1251,8 @@ class App:
             if key == K.backspace and typing and typing.text:
                 typing.text = typing.text[:-1]
                 typing.t = t
+                if not typing.text:
+                    self.lines.remove(typing)  # don't leave an empty box behind
                 self.dirty = True
                 return
         self.combo(self.mod_prefix() + label)
@@ -1133,7 +1261,7 @@ class App:
         last = self.last_line("combo")
         if last and last.text == text:
             last.count += 1
-            last.t = time.time()
+            last.t = time.monotonic()
             self.dirty = True
         else:
             self.add_line("combo", text)
@@ -1143,7 +1271,7 @@ class App:
         if snapshot is not None:
             self.mods = set(snapshot)
         self.mod_used = True
-        self.tap_down, self.last_tap = None, 0.0
+        self.tap_down, self.last_tap = None, -math.inf
         name = button_name(button)
         if pressed:
             self.press[button] = (x, y, t, self.mod_prefix())
@@ -1175,6 +1303,7 @@ class App:
             line.text, line.t = text, t
             if line not in self.lines and self.cfg["show_mouse"]:
                 self.lines.append(line)
+                del self.lines[:-int(self.cfg["max_lines"])]
             self.dirty = True
         else:
             text = f"{prefix}{name} Click"
@@ -1188,11 +1317,12 @@ class App:
         if snapshot is not None:
             self.mods = set(snapshot)
         self.mod_used = True
+        if not dx and not dy:
+            return
         if dy:
             arrow, amount = ("↑" if dy > 0 else "↓"), abs(dy)
         else:
             arrow, amount = ("→" if dx > 0 else "←"), abs(dx)
-        amount = max(1, int(round(amount)))
         text = f"{self.mod_prefix()}Scroll {arrow}"
         last = self.last_line("scroll")
         if last and last.text == text and t - last.t < 1.0:
@@ -1208,23 +1338,20 @@ class App:
             x, y = self.mouse_ctl.position
             _, _, zw, zh = self.cfg["zoom_area"]
             f = max(1.0, float(self.cfg["zoom_factor"]))
-            m = self.sct.monitors[0]
-            bounds = (m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"])
-            img, origin = grab(self.sct, shift_inside(centred(x, y, zw / f, zh / f), bounds))
-            self.zoom_win.render({"img": img, "origin": origin, "point": (x, y)}, "Live")
+            img, origin = grab(self.sct, shift_inside(centred(x, y, zw / f, zh / f), screen_bounds()))
+            # 25 pictures a second: use a faster filter than for still pictures
+            self.zoom_win.render({"img": img, "origin": origin, "point": (x, y)}, "Live", Image.BILINEAR)
         except Exception as exc:
             print("live zoom failed:", exc)
 
     # actions ----------------------------------------------------------------------
     def set_option(self, key, value):
-        self.cfg[key] = value
-        self.panel.set_var(key, value)
-        save_config(self.cfg)
-        self.settings_changed(key)
-        self.tray.refresh()
+        self.panel.vars[key].set(value)  # the panel saves it and calls settings_changed
 
     def settings_changed(self, key):
         self.dirty = True
+        if key in ("live_zoom", "spotlight_enabled"):  # both appear in the tray menu
+            self.tray.refresh()
         if key == "spotlight_enabled" and not self.cfg[key]:
             self.spotlight.stop()
         if key in ("live_zoom", "show_zoom", "show_outlines"):
@@ -1257,6 +1384,7 @@ class App:
         self.paused = not self.paused
         self.lines, self.press, self.last_click = [], {}, None
         if self.paused:
+            self.zoom_res, self.zoom_until = None, None
             self.zoom_win.clear()
             self.spotlight.stop()
         self.lines.append(Line("info", "KeyViz paused" if self.paused else "KeyViz on"))
@@ -1265,11 +1393,16 @@ class App:
         self.tray.refresh()
 
     def pick_area(self, which):
+        if self.selecting:
+            return
         self.selecting = True
+        self.spotlight.stop()
         self.key_win.withdraw()
         self.zoom_win.withdraw()
         label = "KEYSTROKE" if which == "key_area" else "ZOOM"
         rect = select_region(self.root, f"Drag a rectangle for the {label} area   (Esc to cancel)")
+        if self.closed:  # quit from the tray while choosing
+            return
         if rect:
             self.cfg[which] = list(rect)
             (self.key_win if which == "key_area" else self.zoom_win).set_area(rect)
@@ -1280,6 +1413,7 @@ class App:
             w.attributes("-topmost", True)
             make_click_through(w)
         self.press, self.selecting = {}, False
+        self.mods.clear()  # key releases were ignored while choosing
         self.zoom_res = None
         self.zoom_win.clear()
         self.dirty = True
@@ -1306,6 +1440,7 @@ class App:
                 pass
         self.worker.submit(None)
         self.tray.stop()
+        self.sct.close()
         self.root.destroy()
 
     def run(self):
