@@ -19,6 +19,12 @@ magnified picture of where you clicked.
 
 The overlays stay on top. On Windows, clicks pass straight through them.
 
+## Two versions
+
+- **Python** (`keyviz.py`): the original, described below.
+- **Rust** ([`rust/`](rust/README.md)): a native Windows program that needs no Python and uses
+  no CPU when idle. It has the same features and shares the same settings.
+
 ## Install
 
 You need Python 3.8 or later with Tkinter, which the standard Windows installer includes.
@@ -102,7 +108,7 @@ position.
 
 ## How it works
 
-Everything is in `keyviz.py`.
+Everything in the Python version is in `keyviz.py`. The Rust version has [its own notes](rust/README.md#how-it-works).
 
 | Part | Job |
 | --- | --- |
@@ -115,3 +121,7 @@ Everything is in `keyviz.py`.
 Tkinter isn't thread-safe, so only `App.tick`, on the main thread, touches the windows.
 Other threads must go through the queue. To add a setting, put it in `DEFAULTS` (and
 `LIMITS` if it is a number), then add a control for it in `Panel`.
+
+## Licence
+
+[MIT](LICENSE): you can use, change and share KeyViz freely, as long as you keep the copyright notice.

@@ -10,3 +10,6 @@ dist/
 
 # Log written by the uiautomation package
 @AutomationLog.txt
+
+# Rust build output
+rust/target/
