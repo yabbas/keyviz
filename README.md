@@ -24,6 +24,8 @@ The overlays stay on top. On Windows, clicks pass straight through them.
 - **Python** (`keyviz.py`): the original, described below.
 - **Rust** ([`rust/`](rust/README.md)): a native Windows program that needs no Python and uses
   no CPU when idle. It has the same features and shares the same settings.
+  **[Download keyviz.exe](https://github.com/yabbas/keyviz/releases/latest)** and run it: there is
+  nothing to install.
 
 ## Install
 

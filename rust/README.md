@@ -6,7 +6,13 @@ Python.
 
 ![Settings window](../docs/settings-rust.png)
 
-## Build and run
+## Download
+
+Get `keyviz.exe` from the [latest release](https://github.com/yabbas/keyviz/releases/latest) and
+run it. It isn't signed, so Windows may say it protected your PC: choose **More info**, then
+**Run anyway**.
+
+## Build it yourself
 
 You need Windows 10 (1703) or later, [Rust](https://rustup.rs) and the C++ build tools that
 the Rust installer offers to add.
